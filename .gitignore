@@ -1,0 +1,49 @@
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Environment variables
+.env
+
+# Google OAuth credentials and tokens
+credentials/
+token.json
+credentials.json
+client_secret*.json
+
+# Logs
+logs/
+*.log
+
+# Local data and extracted documents
+data/
+*.csv
+*.jsonl
+
+# Streamlit
+.streamlit/secrets.toml
+
+# Testing
+.pytest_cache/
+.coverage
+
+
+.venv/
+__pycache__/
+*.pyc
+
+.env
+.env.*
+!.env.example
+
+credentials/
+token.json
+*.pem
+
+data/
+.streamlit/secrets.toml
+
+.pytest_cache/
+.DS_Store
