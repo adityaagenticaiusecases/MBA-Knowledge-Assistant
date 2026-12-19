@@ -1,6 +1,6 @@
 
-import json
 import os
+import json
 import time
 from pathlib import Path
 
@@ -17,201 +17,179 @@ load_dotenv()
 API_KEY = os.getenv("GEMINI_API_KEY")
 
 MODEL = "gemini-embedding-001"
-DIMENSION = 1536
-BATCH_SIZE = 10
+DIMENSIONS = 1536
+BATCH_SIZE = 3
 
-CHUNKS_FILE = Path("data/processed/mba_chunks.jsonl")
-OUTPUT_FILE = Path("data/processed/mba_embeddings.jsonl")
+BASE_DIR = Path(__file__).resolve().parents[2]
+
+INPUT_FILE = BASE_DIR / "data" / "processed" / "mba_chunks.jsonl"
+OUTPUT_FILE = BASE_DIR / "data" / "processed" / "mba_embeddings.jsonl"
 
 if not API_KEY:
-    raise ValueError("GEMINI_API_KEY missing in .env")
+    raise ValueError("GEMINI_API_KEY not found in .env file")
 
-if not CHUNKS_FILE.exists():
-    raise FileNotFoundError(f"Missing file: {CHUNKS_FILE}")
+if not INPUT_FILE.exists():
+    raise FileNotFoundError(f"Chunks file not found: {INPUT_FILE}")
 
 client = genai.Client(api_key=API_KEY)
 
-# --------------------------------------------------
-# LOAD CHUNKS
-# --------------------------------------------------
-
-print("\nLoading MBA chunks...")
-
-chunks = []
-
-with CHUNKS_FILE.open("r", encoding="utf-8") as file:
-    for line in file:
-        if line.strip():
-            chunks.append(json.loads(line))
-
-print("Total chunks:", len(chunks))
 
 # --------------------------------------------------
 # LOAD EXISTING EMBEDDINGS
 # --------------------------------------------------
 
-completed_ids = set()
+def load_existing_embeddings():
 
-if OUTPUT_FILE.exists():
+    existing_ids = set()
 
-    with OUTPUT_FILE.open("r", encoding="utf-8") as file:
+    if OUTPUT_FILE.exists():
+        with open(OUTPUT_FILE, "r", encoding="utf-8") as file:
+            for line in file:
+                if not line.strip():
+                    continue
+
+                record = json.loads(line)
+
+                if record.get("chunk_id"):
+                    existing_ids.add(record["chunk_id"])
+
+    return existing_ids
+
+
+# --------------------------------------------------
+# LOAD DOCUMENT CHUNKS
+# --------------------------------------------------
+
+def load_chunks():
+
+    chunks = []
+
+    with open(INPUT_FILE, "r", encoding="utf-8") as file:
         for line in file:
-            if not line.strip():
-                continue
+            if line.strip():
+                chunks.append(json.loads(line))
 
-            record = json.loads(line)
+    return chunks
 
-            vector = record.get("embedding", [])
-
-            if len(vector) != DIMENSION:
-                raise ValueError(
-                    f"Existing embedding has invalid dimensions: "
-                    f"{record.get('chunk_id')}"
-                )
-
-            if record.get("embedding_model") != MODEL:
-                raise ValueError(
-                    "Existing embeddings use a different model. "
-                    "Do not mix embedding models in one Pinecone index."
-                )
-
-            completed_ids.add(record["chunk_id"])
-
-print("Already completed:", len(completed_ids))
-
-remaining = [
-    chunk for chunk in chunks
-    if chunk["chunk_id"] not in completed_ids
-]
-
-print("Remaining chunks:", len(remaining))
-
-if not remaining:
-    print("\nAll chunks already have embeddings.")
-    raise SystemExit(0)
 
 # --------------------------------------------------
-# PROCESS BATCHES
+# GENERATE EMBEDDINGS IN BATCHES
 # --------------------------------------------------
 
-success_count = 0
-failed = False
+def generate_embeddings():
 
-for start in range(0, len(remaining), BATCH_SIZE):
+    chunks = load_chunks()
+    existing_ids = load_existing_embeddings()
 
-    batch = remaining[start:start + BATCH_SIZE]
-    batch_number = start // BATCH_SIZE + 1
+    remaining_chunks = [
+        chunk for chunk in chunks
+        if chunk["chunk_id"] not in existing_ids
+    ]
 
-    texts = [item["text"] for item in batch]
+    print("\nMBA EMBEDDING ENGINE")
+    print("--------------------")
+    print("Total chunks:", len(chunks))
+    print("Already embedded:", len(existing_ids))
+    print("Remaining chunks:", len(remaining_chunks))
+    print("Batch size:", BATCH_SIZE)
 
-    print(
-        f"\nBatch {batch_number}: "
-        f"processing {len(batch)} chunks..."
-    )
+    if not remaining_chunks:
+        print("\nAll chunks already have embeddings.")
+        return
 
-    response = None
+    successful = 0
 
-    for attempt in range(1, 4):
+    for start in range(0, len(remaining_chunks), BATCH_SIZE):
+
+        batch = remaining_chunks[start:start + BATCH_SIZE]
+        texts = [chunk["text"] for chunk in batch]
+
+        print(
+            f"\nProcessing batch "
+            f"{start // BATCH_SIZE + 1} "
+            f"({len(batch)} chunks)"
+        )
 
         try:
-
             response = client.models.embed_content(
                 model=MODEL,
                 contents=texts,
                 config=types.EmbedContentConfig(
                     task_type="RETRIEVAL_DOCUMENT",
-                    output_dimensionality=DIMENSION
+                    output_dimensionality=DIMENSIONS
                 )
             )
 
-            break
+            if not response.embeddings:
+                raise ValueError("Gemini returned no embeddings.")
+
+            if len(response.embeddings) != len(batch):
+                raise ValueError(
+                    "Number of returned embeddings does not match batch size."
+                )
+
+            records = []
+
+            for chunk, embedding in zip(batch, response.embeddings):
+
+                vector = embedding.values
+
+                if len(vector) != DIMENSIONS:
+                    raise ValueError(
+                        f"Unexpected embedding dimension: {len(vector)}"
+                    )
+
+                record = {
+                    **chunk,
+                    "embedding_model": MODEL,
+                    "embedding_dimensions": DIMENSIONS,
+                    "embedding": vector
+                }
+
+                records.append(record)
+
+            # Save each successful batch immediately.
+            with open(OUTPUT_FILE, "a", encoding="utf-8") as file:
+                for record in records:
+                    file.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+            successful += len(records)
+
+            print("Batch saved successfully.")
+            print("New embeddings generated:", successful)
+
+            # Small pause between requests.
+            time.sleep(10)
 
         except Exception as error:
 
-            error_text = str(error)
+            error_message = str(error)
 
-            print(f"Attempt {attempt} failed: {error_text[:500]}")
+            print("\nEMBEDDING ERROR:")
+            print(error_message)
 
-            if (
-                "429" in error_text
-                or "RESOURCE_EXHAUSTED" in error_text
-                or "quota" in error_text.lower()
-            ):
-                print(
-                    "\nGemini quota limit reached. "
-                    "Stopping safely."
-                )
-                failed = True
+            if "429" in error_message or "RESOURCE_EXHAUSTED" in error_message:
+                print("\nGemini quota/rate limit reached.")
+                print("Progress has been saved.")
+                print("Run this script again after quota resets.")
                 break
 
-            if attempt < 3:
-                time.sleep(5 * attempt)
+            print("\nProcessing stopped to protect existing progress.")
+            raise
 
-    if failed:
-        break
+    final_ids = load_existing_embeddings()
 
-    if response is None:
-        print("Batch failed after retries. Stopping.")
-        break
+    print("\n--------------------")
+    print("EMBEDDING SUMMARY")
+    print("--------------------")
+    print("Total chunks:", len(chunks))
+    print("Saved embeddings:", len(final_ids))
+    print("Remaining:", max(0, len(chunks) - len(final_ids)))
 
-    embeddings = response.embeddings
-
-    if len(embeddings) != len(batch):
-        raise ValueError(
-            "Embedding count does not match batch size."
-        )
-
-    # Save successful batch immediately.
-    with OUTPUT_FILE.open("a", encoding="utf-8") as file:
-
-        for chunk, embedding in zip(batch, embeddings):
-
-            vector = embedding.values
-
-            if len(vector) != DIMENSION:
-                raise ValueError(
-                    f"Invalid vector dimensions for {chunk['chunk_id']}"
-                )
-
-            record = {
-                **chunk,
-                "embedding_model": MODEL,
-                "embedding_dimensions": DIMENSION,
-                "embedding": vector
-            }
-
-            file.write(
-                json.dumps(record, ensure_ascii=False) + "\n"
-            )
-
-        file.flush()
-
-    success_count += len(batch)
-
-    print(
-        f"Batch saved successfully. "
-        f"New embeddings: {success_count}"
-    )
-
-    # Small pause between requests.
-    time.sleep(1)
 
 # --------------------------------------------------
-# FINAL SUMMARY
+# RUN
 # --------------------------------------------------
 
-print("\n--------------------------------")
-print("EMBEDDING PROCESS SUMMARY")
-print("--------------------------------")
-
-print("Previously completed:", len(completed_ids))
-print("Newly completed:", success_count)
-print("Total saved:", len(completed_ids) + success_count)
-print("Remaining:", len(remaining) - success_count)
-
-if failed:
-    print("\nStopped because of API quota.")
-else:
-    print("\nProcessing session completed.")
-
-print("--------------------------------")
+if __name__ == "__main__":
+    generate_embeddings()

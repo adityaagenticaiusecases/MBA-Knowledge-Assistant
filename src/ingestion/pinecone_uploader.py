@@ -1,11 +1,10 @@
 
-import json
 import os
-import time
+import json
 from pathlib import Path
 
 from dotenv import load_dotenv
-from pinecone import Pinecone, ServerlessSpec
+from pinecone import Pinecone
 
 # --------------------------------------------------
 # CONFIGURATION
@@ -15,189 +14,135 @@ load_dotenv()
 
 API_KEY = os.getenv("PINECONE_API_KEY")
 INDEX_NAME = os.getenv("PINECONE_INDEX_NAME", "mba-knowledge-index")
+NAMESPACE = "mba-documents"
 
-DIMENSION = 1536
-METRIC = "cosine"
-CLOUD = "aws"
-REGION = "us-east-1"
+BASE_DIR = Path(__file__).resolve().parents[2]
 
-INPUT_FILE = Path("data/processed/mba_embeddings.jsonl")
+INPUT_FILE = (
+    BASE_DIR
+    / "data"
+    / "processed"
+    / "mba_embeddings_clean.jsonl"
+)
 
-# --------------------------------------------------
-# VALIDATE CONFIGURATION
-# --------------------------------------------------
+BATCH_SIZE = 50
 
 if not API_KEY:
-    raise ValueError(
-        "PINECONE_API_KEY is missing. Check your project .env file."
-    )
+    raise ValueError("PINECONE_API_KEY missing in .env")
 
 if not INPUT_FILE.exists():
-    raise FileNotFoundError(
-        f"Embeddings file not found: {INPUT_FILE}"
-    )
+    raise FileNotFoundError(f"Embedding file not found: {INPUT_FILE}")
+
 
 # --------------------------------------------------
 # CONNECT TO PINECONE
 # --------------------------------------------------
 
-print("\nConnecting to Pinecone...")
-
 pc = Pinecone(api_key=API_KEY)
-
-existing_indexes = pc.list_indexes().names()
-
-# Create the index only if it does not already exist.
-if INDEX_NAME not in existing_indexes:
-    print(f"Creating index: {INDEX_NAME}")
-
-    pc.create_index(
-        name=INDEX_NAME,
-        dimension=DIMENSION,
-        metric=METRIC,
-        spec=ServerlessSpec(
-            cloud=CLOUD,
-            region=REGION
-        )
-    )
-
-    print("Index creation requested.")
-else:
-    print(f"Index already exists: {INDEX_NAME}")
-
-# Wait until the index is ready.
-while True:
-    description = pc.describe_index(INDEX_NAME)
-
-    if description.status["ready"]:
-        break
-
-    print("Waiting for Pinecone index...")
-    time.sleep(5)
-
-if description.dimension != DIMENSION:
-    raise ValueError(
-        f"Index dimension is {description.dimension}, "
-        f"but Gemini embeddings require {DIMENSION}. "
-        "Do not upload until the dimensions match."
-    )
 
 index = pc.Index(INDEX_NAME)
 
-print("Pinecone index is ready.")
 
 # --------------------------------------------------
-# READ GEMINI EMBEDDINGS
+# LOAD AND UPLOAD VECTORS
 # --------------------------------------------------
 
-print("\nReading Gemini embeddings...")
+def load_records():
 
-records = []
+    records = []
 
-with INPUT_FILE.open("r", encoding="utf-8") as file:
-    for line_number, line in enumerate(file, start=1):
-        if not line.strip():
-            continue
+    with open(INPUT_FILE, "r", encoding="utf-8") as file:
 
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError as error:
-            raise ValueError(
-                f"Invalid JSON on line {line_number}: {error}"
-            )
+        for line in file:
 
-        # Accept common vector field names.
-        vector = (
-            record.get("embedding")
-            or record.get("vector")
-            or record.get("values")
+            if line.strip():
+                records.append(json.loads(line))
+
+    return records
+
+
+def upload_vectors():
+
+    records = load_records()
+
+    print("\nPINECONE MBA KNOWLEDGE UPLOADER")
+    print("--------------------------------")
+    print("Index:", INDEX_NAME)
+    print("Namespace:", NAMESPACE)
+    print("Total records:", len(records))
+
+    stats = index.describe_index_stats()
+
+    dimension = stats.dimension
+
+    if dimension != 1536:
+        raise ValueError(
+            f"Index dimension mismatch. Expected 1536, got {dimension}"
         )
 
-        if not isinstance(vector, list):
-            raise ValueError(
-                f"No embedding vector found on line {line_number}. "
-                f"Available fields: {list(record.keys())}"
-            )
+    uploaded = 0
 
-        if len(vector) != DIMENSION:
-            raise ValueError(
-                f"Line {line_number} has {len(vector)} dimensions; "
-                f"expected {DIMENSION}."
-            )
+    for start in range(0, len(records), BATCH_SIZE):
 
-        chunk_id = (
-            record.get("chunk_id")
-            or record.get("id")
+        batch = records[start:start + BATCH_SIZE]
+
+        vectors = []
+
+        for record in batch:
+
+            vector = {
+                "id": record["chunk_id"],
+                "values": record["embedding"],
+                "metadata": {
+                    "source_file": str(record["source_file"]),
+                    "file_type": str(record["file_type"]),
+                    "location": str(record["location"]),
+                    "chunk_index": int(record["chunk_index"]),
+                    "word_count": int(record["word_count"]),
+                    "text": str(record["text"])
+                }
+            }
+
+            vectors.append(vector)
+
+        index.upsert(
+            vectors=vectors,
+            namespace=NAMESPACE
         )
 
-        if not chunk_id:
-            raise ValueError(
-                f"Missing chunk ID on line {line_number}."
-            )
+        uploaded += len(vectors)
 
-        # Keep useful source information and the chunk text
-        # so the chatbot can cite and display retrieved passages.
-        metadata = {}
+        print(
+            f"Uploaded {uploaded}/{len(records)} vectors"
+        )
 
-        for key in [
-            "source_file",
-            "file_type",
-            "location",
-            "chunk_index",
-            "word_count",
-            "text"
-        ]:
-            value = record.get(key)
+    print("\nUpload requests completed.")
+    print("Verifying Pinecone vector count...")
 
-            if value is not None and isinstance(
-                value, (str, int, float, bool)
-            ):
-                metadata[key] = value
+    # Allow the vector index to reflect recent upserts.
+    import time
+    time.sleep(5)
 
-        records.append({
-            "id": str(chunk_id),
-            "values": [float(value) for value in vector],
-            "metadata": metadata
-        })
+    final_stats = index.describe_index_stats()
 
-if not records:
-    raise ValueError("No valid embedding records were found.")
+    namespace_stats = (
+        final_stats.namespaces.get(NAMESPACE)
+    )
 
-print(f"Total embeddings loaded: {len(records)}")
+    final_count = (
+        namespace_stats.vector_count
+        if namespace_stats else 0
+    )
 
-# --------------------------------------------------
-# UPLOAD VECTORS
-# --------------------------------------------------
+    print("Pinecone namespace vector count:", final_count)
 
-print("\nUploading vectors to Pinecone...")
-print("Please keep this terminal open until upload finishes.")
+    if final_count >= len(records):
+        print("\nSUCCESS: All expected vectors are present.")
+    else:
+        print("\nWARNING: Vector count is lower than expected.")
+        print("Check Pinecone indexing and retry verification.")
 
-response = index.upsert(
-    vectors=records,
-    namespace="mba-documents",
-    batch_size=50,
-    max_concurrency=2,
-    show_progress=True
-)
 
-print("\nUpload request completed.")
+if __name__ == "__main__":
+    upload_vectors()
 
-# --------------------------------------------------
-# VERIFY UPLOAD
-# --------------------------------------------------
-
-time.sleep(3)
-
-stats = index.describe_index_stats()
-
-print("\n--------------------------------")
-print("PINECONE UPLOAD SUMMARY")
-print("--------------------------------")
-print(f"Index name: {INDEX_NAME}")
-print(f"Dimension: {DIMENSION}")
-print(f"Namespace: mba-documents")
-print(f"Uploaded in this run: {len(records)}")
-print(f"Total vectors in index: {stats.total_vector_count}")
-print("--------------------------------")
-
-print("\nStage 7 completed successfully.")
