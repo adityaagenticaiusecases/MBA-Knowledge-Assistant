@@ -44,6 +44,7 @@ def generate_with_openai(prompt):
     return answer
 
 
+
 def generate_with_openrouter(prompt):
     api_key = os.getenv("OPENROUTER_API_KEY")
     if not api_key:
@@ -51,7 +52,9 @@ def generate_with_openrouter(prompt):
 
     client = OpenAI(
         api_key=api_key,
-        base_url="https://openrouter.ai/api/v1"
+        base_url="https://openrouter.ai/api/v1",
+        timeout=45.0,
+        max_retries=0
     )
 
     response = client.chat.completions.create(
@@ -64,6 +67,7 @@ def generate_with_openrouter(prompt):
         raise ValueError("OpenRouter returned an empty response")
 
     return answer
+
 
 
 def generate_with_deepseek(prompt):

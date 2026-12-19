@@ -1,5 +1,7 @@
 
 import os
+import time
+
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -29,13 +31,13 @@ TOP_K = 5
 # --------------------------------------------------
 
 if not GEMINI_API_KEY:
-    raise ValueError("GEMINI_API_KEY missing in .env")
+    raise ValueError("GEMINI_API_KEY missing")
 
 if not PINECONE_API_KEY:
-    raise ValueError("PINECONE_API_KEY missing in .env")
+    raise ValueError("PINECONE_API_KEY missing")
 
 # --------------------------------------------------
-# CONNECT TO GEMINI AND PINECONE
+# INITIALIZE CLIENTS
 # --------------------------------------------------
 
 gemini_client = genai.Client(
@@ -54,6 +56,8 @@ index = pc.Index(INDEX_NAME)
 
 def create_query_embedding(question):
 
+    start = time.perf_counter()
+
     response = gemini_client.models.embed_content(
         model=EMBEDDING_MODEL,
         contents=question,
@@ -70,8 +74,11 @@ def create_query_embedding(question):
             f"Expected {DIMENSION} dimensions, got {len(vector)}"
         )
 
-    return vector
+    elapsed = time.perf_counter() - start
 
+    print(f"Gemini embedding time: {elapsed:.2f} seconds")
+
+    return vector
 
 # --------------------------------------------------
 # SEARCH PINECONE
@@ -79,11 +86,15 @@ def create_query_embedding(question):
 
 def retrieve_documents(question, top_k=TOP_K):
 
+    total_start = time.perf_counter()
+
     print("\nCreating question embedding...")
 
     query_vector = create_query_embedding(question)
 
     print("Searching MBA knowledge database...")
+
+    pinecone_start = time.perf_counter()
 
     results = index.query(
         namespace=NAMESPACE,
@@ -91,6 +102,10 @@ def retrieve_documents(question, top_k=TOP_K):
         top_k=top_k,
         include_metadata=True
     )
+
+    pinecone_time = time.perf_counter() - pinecone_start
+
+    print(f"Pinecone search time: {pinecone_time:.2f} seconds")
 
     matches = []
 
@@ -114,8 +129,16 @@ def retrieve_documents(question, top_k=TOP_K):
             )
         })
 
-    return matches
+    total_time = time.perf_counter() - total_start
 
+    print("\nRETRIEVAL PERFORMANCE")
+    print("------------------------------")
+    print(f"Gemini embedding: {total_time - pinecone_time:.2f} seconds (includes local processing)")
+    print(f"Pinecone search:  {pinecone_time:.2f} seconds")
+    print(f"Total retrieval:  {total_time:.2f} seconds")
+    print(f"Passages found:   {len(matches)}")
+
+    return matches
 
 # --------------------------------------------------
 # DISPLAY RESULTS
@@ -147,7 +170,6 @@ def display_results(question, matches):
         print("\nRETRIEVED CONTENT:")
         print(result["text"])
 
-
 # --------------------------------------------------
 # MAIN PROGRAM
 # --------------------------------------------------
@@ -160,6 +182,7 @@ if __name__ == "__main__":
 
     if not question:
         print("Please enter a question.")
+
     else:
         try:
             matches = retrieve_documents(question)
